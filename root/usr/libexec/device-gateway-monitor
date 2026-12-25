@@ -1,0 +1,51 @@
+#!/bin/sh
+
+set -u
+STATUS='/tmp/device-gateway.gateways'
+OLD='/tmp/device-gateway.gateways.previous'
+
+while :; do
+	global_enabled="$(uci -q get device-gateway.main.health_enabled)"
+	[ -n "$global_enabled" ] || global_enabled='1'
+	interval="$(uci -q get device-gateway.main.health_interval)"
+	case "$interval" in ''|*[!0-9]*) interval=30 ;; esac
+	[ "$interval" -ge 5 ] 2>/dev/null || interval=5
+	[ "$interval" -le 3600 ] 2>/dev/null || interval=3600
+	TMP="$STATUS.$$"
+	: > "$TMP"
+	if [ "$global_enabled" = '1' ]; then
+		uci -q show device-gateway | sed -n 's/^device-gateway\.\([^=]*\)=gateway_preset$/\1/p' | while IFS= read -r id; do
+			[ -n "$id" ] || continue
+			enabled="$(uci -q get device-gateway."$id".health_enabled)"
+			[ -n "$enabled" ] || enabled='1'
+			[ "$enabled" = '1' ] || continue
+			label="$(uci -q get device-gateway."$id".label)"
+			gw4="$(uci -q get device-gateway."$id".address)"
+			target4="$(uci -q get device-gateway."$id".health_target4)"
+			[ -n "$target4" ] || target4="$gw4"
+			if [ -n "$target4" ]; then
+				if ping -c 1 -W 1 "$target4" >/dev/null 2>&1; then s4=online; else s4=offline; fi
+				printf '%s\t%s\tipv4\t%s\t%s\n' "$id" "$label" "$s4" "$target4" >> "$TMP"
+			fi
+			gw6="$(uci -q get device-gateway."$id".ipv6_gateway)"
+			target6="$(uci -q get device-gateway."$id".health_target6)"
+			dev="$(uci -q get device-gateway."$id".ipv6_ifname)"
+			[ -n "$target6" ] || target6="$gw6"
+			[ -n "$dev" ] || dev='br-lan'
+			if [ -n "$target6" ]; then
+				if ping -6 -c 1 -W 1 -I "$dev" "$target6" >/dev/null 2>&1; then s6=online; else s6=offline; fi
+				printf '%s\t%s\tipv6\t%s\t%s\n' "$id" "$label" "$s6" "$target6" >> "$TMP"
+			fi
+		done
+	fi
+	chmod 0644 "$TMP"
+	mv -f "$TMP" "$STATUS"
+	if [ -r "$OLD" ]; then
+		while IFS="$(printf '\t')" read -r id label family state target; do
+			previous="$(awk -F '\t' -v id="$id" -v family="$family" '$1==id && $3==family {print $4; exit}' "$OLD")"
+			[ -z "$previous" ] || [ "$previous" = "$state" ] || logger -t device-gateway "网关 $label $family 状态：$previous -> $state"
+		done < "$STATUS"
+	fi
+	cp "$STATUS" "$OLD"
+	sleep "$interval"
+done

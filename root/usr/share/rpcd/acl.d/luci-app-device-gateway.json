@@ -1,0 +1,23 @@
+{
+	"luci-app-device-gateway": {
+		"description": "Manage per-device IPv4 DHCP and IPv6 routing settings",
+		"read": {
+			"file": {
+				"/tmp/device-gateway.status": [ "read" ],
+				"/tmp/device-gateway.ipv6.status": [ "read" ],
+				"/tmp/device-gateway.gateways": [ "read" ],
+				"/tmp/device-gateway.devices": [ "read" ]
+			},
+			"uci": [ "device-gateway", "dhcp", "network" ],
+			"ubus": {
+				"network.interface": [ "dump" ],
+				"luci-rpc": [ "getHostHints" ],
+				"file": [ "read" ]
+			}
+		},
+		"write": {
+			"uci": [ "device-gateway" ]
+		}
+	}
+}
+

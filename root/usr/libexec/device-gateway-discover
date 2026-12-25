@@ -1,0 +1,26 @@
+#!/bin/sh
+
+set -u
+OUT='/tmp/device-gateway.devices'
+TMP="$OUT.$$"
+
+while :; do
+	dev="$(ubus call network.interface.lan status 2>/dev/null | jsonfilter -e '@.l3_device' 2>/dev/null | head -n 1)"
+	[ -n "$dev" ] || dev='br-lan'
+	: > "$TMP"
+	if [ -d "/sys/class/net/$dev" ]; then
+		ip -4 neigh show dev "$dev" 2>/dev/null | awk '
+			$0 ~ /lladdr/ && $0 !~ /(FAILED|INCOMPLETE)/ {
+				mac=""; state=$NF; for (i=1; i<=NF; i++) if ($i=="lladdr") mac=tolower($(i+1));
+				if (mac != "") printf "%s\t%s\t%s\t%s\n", mac, $1, "ipv4", state;
+			}' >> "$TMP"
+		ip -6 neigh show dev "$dev" 2>/dev/null | awk '
+			$0 ~ /lladdr/ && $0 !~ /(FAILED|INCOMPLETE)/ {
+				mac=""; state=$NF; for (i=1; i<=NF; i++) if ($i=="lladdr") mac=tolower($(i+1));
+				if (mac != "") printf "%s\t%s\t%s\t%s\n", mac, $1, "ipv6", state;
+			}' >> "$TMP"
+	fi
+	chmod 0644 "$TMP"
+	mv -f "$TMP" "$OUT"
+	sleep 15
+done

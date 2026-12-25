@@ -1,0 +1,15 @@
+#!/bin/sh
+
+case "${ACTION:-}" in
+	ifup|ifupdate|ifdown) ;;
+	*) exit 0 ;;
+esac
+
+case "${INTERFACE:-}" in
+	lan|wan6|wan) ;;
+	*) exit 0 ;;
+esac
+
+[ -x /etc/init.d/device-gateway-ipv6 ] || exit 0
+/etc/init.d/device-gateway-ipv6 reload >/dev/null 2>&1 &
+exit 0

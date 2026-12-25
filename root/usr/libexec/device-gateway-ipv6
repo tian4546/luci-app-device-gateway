@@ -1,0 +1,252 @@
+#!/bin/sh
+# Independent IPv6 MAC policy-routing reconciler. Runtime objects are ephemeral.
+
+set -u
+NFT_BRIDGE='dgateway6'
+NFT_INET='dgateway6'
+STATE='/tmp/device-gateway.ipv6.state'
+STATUS='/tmp/device-gateway.ipv6.status'
+LOCK='/var/lock/device-gateway-ipv6.lock'
+PRIORITY_BASE=8800
+TABLE_BASE=42100
+CODES='0x40000000 0x50000000 0x60000000 0x70000000 0x80000000 0x90000000 0xa0000000 0xb0000000 0xc0000000 0xd0000000 0xe0000000 0xf0000000'
+
+log() {
+	logger -t device-gateway-ipv6 "$*"
+	printf '%s · %s\n' "$(date '+%F %T')" "$*" > "$STATUS.tmp" && mv -f "$STATUS.tmp" "$STATUS"
+}
+
+fail() {
+	log "错误：$*"
+	return 1
+}
+
+sections_of_type() {
+	uci -q show device-gateway | sed -n "s/^device-gateway\.\([^=]*\)=$1$/\1/p"
+}
+
+contains_word() {
+	case " $1 " in *" $2 "*) return 0 ;; *) return 1 ;; esac
+}
+
+old_state_has_rule() {
+	[ -r "$STATE" ] || return 1
+	awk -v p="$1" -v m="$2" -v t="$3" '$1 == "R" && $2 == p && $3 == m && $4 == t { found=1 } END { exit !found }' "$STATE"
+}
+
+old_state_has_table() {
+	[ -r "$STATE" ] || return 1
+	awk -v t="$1" '$1 == "R" && $4 == t { found=1 } END { exit !found }' "$STATE"
+}
+
+old_state_has_mark() {
+	[ -r "$STATE" ] || return 1
+	awk -v m="$1" '$1 == "R" && $3 == m { found=1 } END { exit !found }' "$STATE"
+}
+
+write_state_add() {
+	printf '%s\n' "$*" >> "$NEXT_STATE"
+}
+
+cleanup_state_file() {
+	file="$1"
+	[ -r "$file" ] || return 0
+	while IFS=' ' read -r kind a b c d e; do
+		case "$kind" in
+			R)
+				# priority, fwmark code, table, next hop, interface
+				ip -6 rule del priority "$a" fwmark "$b/0xf0000000" lookup "$c" >/dev/null 2>&1 || true
+				ip -6 route del table "$c" default via "$d" dev "$e" >/dev/null 2>&1 || true ;;
+			P) ip -6 route del table "$a" "$b" dev "$c" >/dev/null 2>&1 || true ;;
+			N)
+				if nft list table bridge "$NFT_BRIDGE" >/dev/null 2>&1; then nft delete table bridge "$NFT_BRIDGE" >/dev/null 2>&1 || true; fi
+				if nft list table inet "$NFT_INET" >/dev/null 2>&1; then nft delete table inet "$NFT_INET" >/dev/null 2>&1 || true; fi ;;
+		esac
+	done < "$file"
+	rm -f "$file"
+}
+
+cleanup_current() {
+	cleanup_state_file "$STATE"
+}
+
+command -v nft >/dev/null 2>&1 || { fail '缺少 nft 命令'; exit 1; }
+command -v ip >/dev/null 2>&1 || { fail '缺少 ip 命令'; exit 1; }
+command -v flock >/dev/null 2>&1 || { fail '缺少 flock 命令'; exit 1; }
+exec 9>"$LOCK" || { fail '无法创建锁文件'; exit 1; }
+flock -x 9 || { fail '无法取得 IPv6 同步锁'; exit 1; }
+
+ipv6_enabled="$(uci -q get device-gateway.main.ipv6_enabled)"
+[ "${DG6_STOP:-0}" != '1' ] || { cleanup_current; log 'IPv6 临时运行对象已清理'; exit 0; }
+[ "$ipv6_enabled" = '1' ] || {
+	cleanup_current
+	log 'IPv6 按设备分流已关闭，IPv4 服务未受影响'
+	exit 0
+}
+
+LAN_DEV="$(ubus call network.interface.lan status 2>/dev/null | jsonfilter -e '@.l3_device' 2>/dev/null | head -n 1)"
+[ -n "$LAN_DEV" ] || LAN_DEV='br-lan'
+[ -d "/sys/class/net/$LAN_DEV" ] || { fail "LAN 接口不存在：$LAN_DEV"; exit 1; }
+
+TMP="$(mktemp -d /tmp/device-gateway-ipv6.XXXXXX)" || { fail '无法创建临时目录'; exit 1; }
+trap 'rm -rf "$TMP"' EXIT HUP INT TERM
+NEXT_STATE="$TMP/state"
+NFT_BATCH="$TMP/nft"
+GW_MAP="$TMP/gateways"
+RULE_MAP="$TMP/rules"
+DNS_RULES="$TMP/dns-rules"
+: > "$NEXT_STATE"; : > "$NFT_BATCH"; : > "$GW_MAP"; : > "$RULE_MAP"
+: > "$DNS_RULES"
+
+# Collect only IPv6 gateways referenced by enabled device rules.
+GW_IDS=''
+for section in $(sections_of_type rule); do
+	[ "$(uci -q get device-gateway."$section".enabled)" = '0' ] && continue
+	[ "$(uci -q get device-gateway."$section".ipv6_enabled)" = '0' ] && continue
+	mac="$(uci -q get device-gateway."$section".mac | tr 'A-F' 'a-f')"
+	mode="$(uci -q get device-gateway."$section".ipv6_gateway_mode)"
+	[ -n "$mode" ] || mode='inherit'
+	dns_mode="$(uci -q get device-gateway."$section".ipv6_dns_mode)"
+	[ -n "$dns_mode" ] || dns_mode='inherit'
+	[ "$mode" != 'inherit' ] || [ "$dns_mode" = 'custom' ] || continue
+	printf '%s\n' "$mac" | grep -Eiq '^([0-9a-f]{2}:){5}[0-9a-f]{2}$' || { fail "设备规则 $section 的 MAC 无效"; exit 1; }
+	if [ "$mode" != 'inherit' ]; then
+		[ -n "$(uci -q get device-gateway."$mode")" ] && [ "$(uci -q get device-gateway."$mode")" = 'gateway_preset' ] || { fail "设备规则 $section 引用的 IPv6 网关预设不存在：$mode"; exit 1; }
+		gw="$(uci -q get device-gateway."$mode".ipv6_gateway)"
+		case "$gw" in *:*) ;; *) fail "网关预设 $mode 缺少有效 IPv6 下一跳"; exit 1 ;; esac
+		case "$gw" in *[!0-9a-fA-F:.]*) fail "网关预设 $mode 的 IPv6 下一跳包含非法字符"; exit 1 ;; esac
+		contains_word "$GW_IDS" "$mode" || GW_IDS="$GW_IDS $mode"
+	fi
+	if [ "$dns_mode" = 'custom' ]; then
+		dns6="$(uci -q get device-gateway."$section".ipv6_dns | tr -d '[:space:]')"
+		case "$dns6" in *:*) ;; *) fail "设备规则 $section 的自定义 IPv6 DNS 无效"; exit 1 ;; esac
+		case "$dns6" in *,*) fail "当前每台设备只支持一个自定义 IPv6 DNS 地址"; exit 1 ;; esac
+	fi
+	printf '%s|%s|%s\n' "$mac" "$mode" "$section" >> "$RULE_MAP"
+done
+
+if [ ! -s "$RULE_MAP" ]; then
+	cleanup_current
+	log 'IPv6 已启用，当前没有指定旁路由的设备规则'
+	exit 0
+fi
+
+if [ -e "$STATE" ] && ! grep -qx 'N' "$STATE"; then
+	fail 'IPv6 状态文件格式不完整，保留现有规则供人工检查'; exit 1
+fi
+for family in bridge inet; do
+	if nft list table "$family" "$NFT_BRIDGE" >/dev/null 2>&1 && [ ! -r "$STATE" ]; then
+		fail "nft 表 $family $NFT_BRIDGE 已存在但不属于本插件"; exit 1
+	fi
+done
+
+if [ -n "$(printf '%s' "$GW_IDS" | tr -d '[:space:]')" ]; then
+	PREFIXES="$(ip -6 route show dev "$LAN_DEV" | awk '$1 ~ /^[0-9a-fA-F:]+\/[0-9]+$/ && /proto kernel/ { print $1 }' | sort -u)"
+	[ -n "$PREFIXES" ] || { fail "无法从 $LAN_DEV 读取当前 IPv6 LAN 前缀"; exit 1; }
+	LAN_SOURCE="$(ip -6 addr show dev "$LAN_DEV" scope global | awk '$1 == "inet6" { split($2, a, "/"); print a[1]; exit }')"
+	[ -n "$LAN_SOURCE" ] || { fail "无法从 $LAN_DEV 读取用于 IPv6 路由验证的 LAN 地址"; exit 1; }
+fi
+
+# The high-nibble namespace is intentionally separate from observed proxy marks.
+# Refuse any live mark expression that already uses one of our codes.
+set -- $CODES
+code_index=0
+for id in $GW_IDS; do
+	[ "$code_index" -lt 12 ] || { fail '最多支持 12 个不同的 IPv6 网关预设'; exit 1; }
+	code="$1"; shift
+	index=$((code_index + 1))
+	table=$((TABLE_BASE + code_index))
+	priority=$((PRIORITY_BASE + code_index))
+	gw="$(uci -q get device-gateway."$id".ipv6_gateway)"
+	dev="$(uci -q get device-gateway."$id".ipv6_ifname)"
+	[ -n "$dev" ] || dev="$LAN_DEV"
+	case "$dev" in *[!a-zA-Z0-9_.:-]*) fail "网关预设 $id 的接口名无效"; exit 1 ;; esac
+	[ -d "/sys/class/net/$dev" ] || { fail "网关预设 $id 的接口不存在：$dev"; exit 1; }
+	ip -6 route get "$gw" oif "$dev" >/dev/null 2>&1 || { fail "IPv6 下一跳 $gw 当前无法经 $dev 到达"; exit 1; }
+	if ip -6 rule show | awk -v want="$priority:" '$1 == want { found=1 } END { exit !found }' && ! old_state_has_rule "$priority" "$code" "$table"; then
+		fail "IPv6 rule 优先级 $priority 已被占用"; exit 1
+	fi
+	if { [ -n "$(ip -6 route show table "$table" 2>/dev/null)" ] || ip -6 rule show | grep -E "lookup[[:space:]]+$table([[:space:]]|$)" >/dev/null 2>&1; } && ! old_state_has_table "$table"; then
+		fail "IPv6 路由表 $table 已被占用"; exit 1
+	fi
+	for literal in $(nft -a list ruleset 2>/dev/null | grep -E 'meta mark|ct mark' | grep -Eo '0x[0-9a-fA-F]+' || true); do
+		[ $((literal & 0xf0000000)) -ne $((code & 0xf0000000)) ] || old_state_has_mark "$code" || { fail "mark $code 与现有 nft mark 表达式 $literal 冲突"; exit 1; }
+	done
+	for literal in $(ip -6 rule show | grep -Eo '0x[0-9a-fA-F]+' || true); do
+		[ $((literal & 0xf0000000)) -ne $((code & 0xf0000000)) ] || old_state_has_mark "$code" || { fail "mark $code 与现有 IPv6 rule $literal 冲突"; exit 1; }
+	done
+	printf '%s|%s|%s|%s|%s|%s\n' "$id" "$code" "$table" "$priority" "$gw" "$dev" >> "$GW_MAP"
+	write_state_add "R $priority $code $table $gw $dev"
+	for prefix in $PREFIXES; do write_state_add "P $table $prefix $LAN_DEV"; done
+	code_index=$index
+done
+
+# Resolve each device's MAC to its gateway mark. The early bridge chain proves
+# L2 identity; the late inet chain reapplies the mark after proxy connmark restore.
+MAC_MARKS=''
+SEEN_MACS=' '
+while IFS='|' read -r mac id section; do
+case "$SEEN_MACS" in *" $mac "*) fail "MAC $mac 出现多条 IPv6 规则"; exit 1 ;; esac
+SEEN_MACS="$SEEN_MACS$mac "
+if [ "$id" != 'inherit' ]; then
+	entry="$(awk -F'|' -v id="$id" '$1 == id { print; exit }' "$GW_MAP")"
+	[ -n "$entry" ] || { fail "无法映射设备网关 $id"; exit 1; }
+	IFS='|' read -r _ code _ _ _ _ <<EOF
+$entry
+EOF
+	MAC_MARKS="${MAC_MARKS}${MAC_MARKS:+, }$mac : $code"
+fi
+	dns_mode="$(uci -q get device-gateway."$section".ipv6_dns_mode)"
+	if [ "$dns_mode" = 'custom' ]; then
+		dns6="$(uci -q get device-gateway."$section".ipv6_dns | tr -d '[:space:]')"
+		case "$dns6" in *:*) ;; *) fail "设备规则 $section 的自定义 IPv6 DNS 无效"; exit 1 ;; esac
+		case "$dns6" in *[!0-9a-fA-F:.]*) fail "设备规则 $section 的 IPv6 DNS 包含非法字符"; exit 1 ;; esac
+		printf 'add rule inet %s dns ether saddr %s udp dport 53 dnat ip6 to %s\n' "$NFT_INET" "$mac" "$dns6" >> "$DNS_RULES"
+		printf 'add rule inet %s dns ether saddr %s tcp dport 53 dnat ip6 to %s\n' "$NFT_INET" "$mac" "$dns6" >> "$DNS_RULES"
+	fi
+done < "$RULE_MAP"
+
+if [ -n "$MAC_MARKS" ]; then
+	printf 'add element bridge %s mac_to_mark { %s }\n' "$NFT_BRIDGE" "$MAC_MARKS" >> "$NFT_BATCH"
+	printf 'add element inet %s mac_to_mark { %s }\n' "$NFT_INET" "$MAC_MARKS" >> "$NFT_BATCH"
+	printf 'add rule bridge %s prerouting ether type ip6 ip6 saddr != fe80::/10 ip6 daddr != ff00::/8 meta mark set (meta mark & 0x0fffffff) | (ether saddr map @mac_to_mark)\n' "$NFT_BRIDGE" >> "$NFT_BATCH"
+	printf 'add rule inet %s prerouting ip6 saddr != fe80::/10 ip6 daddr != ff00::/8 meta mark set (meta mark & 0x0fffffff) | (ether saddr map @mac_to_mark)\n' "$NFT_INET" >> "$NFT_BATCH"
+fi
+cat "$DNS_RULES" >> "$NFT_BATCH"
+
+# Build and check the full nft batch before touching active objects.
+printf 'add table bridge %s\n' "$NFT_BRIDGE" > "$TMP/full-nft"
+printf 'add chain bridge %s prerouting { type filter hook prerouting priority -300; policy accept; }\n' "$NFT_BRIDGE" >> "$TMP/full-nft"
+printf 'add map bridge %s mac_to_mark { type ether_addr : mark; }\n' "$NFT_BRIDGE" >> "$TMP/full-nft"
+printf 'add table inet %s\n' "$NFT_INET" >> "$TMP/full-nft"
+printf 'add chain inet %s prerouting { type filter hook prerouting priority 100; policy accept; }\n' "$NFT_INET" >> "$TMP/full-nft"
+printf 'add chain inet %s dns { type nat hook prerouting priority dstnat + 6; policy accept; }\n' "$NFT_INET" >> "$TMP/full-nft"
+printf 'add map inet %s mac_to_mark { type ether_addr : mark; }\n' "$NFT_INET" >> "$TMP/full-nft"
+cat "$NFT_BATCH" >> "$TMP/full-nft"
+sed 's/dgateway6/dg6check/g' "$TMP/full-nft" > "$TMP/check-nft"
+nft -c -f "$TMP/check-nft" || { fail 'nft 规则语法或内核能力检查失败，现有运行规则保留'; exit 1; }
+
+# Publish desired state before applying anything so any partial failure rolls back.
+printf 'N\n' >> "$NEXT_STATE"
+chmod 600 "$NEXT_STATE"
+cleanup_current
+cp "$NEXT_STATE" "$STATE"
+chmod 600 "$STATE"
+
+rollback() { cleanup_state_file "$STATE"; }
+failed=0
+while IFS='|' read -r id code table priority gw dev; do
+	for prefix in $PREFIXES; do ip -6 route add table "$table" "$prefix" dev "$LAN_DEV" || failed=1; done
+	ip -6 route add table "$table" default via "$gw" dev "$dev" || failed=1
+done < "$GW_MAP"
+if [ "$failed" = '1' ]; then rollback; fail 'IPv6 路由发布失败，已回滚本插件对象'; exit 1; fi
+
+nft -f "$TMP/full-nft" || { rollback; fail 'nft 规则发布失败，IPv6 路由已回滚'; exit 1; }
+
+while IFS='|' read -r id code table priority gw dev; do
+	ip -6 rule add priority "$priority" fwmark "$code/0xf0000000" lookup "$table" || { rollback; fail "无法添加 IPv6 policy rule $priority，已回滚"; exit 1; }
+	lookup="$(ip -6 route get 2606:4700:4700::1111 from "$LAN_SOURCE" iif "$LAN_DEV" mark "$code" 2>/dev/null)"
+	case " $lookup " in *"table $table"*) ;; *) rollback; fail "mark $code 未命中预期路由表 $table，已回滚"; exit 1 ;; esac
+done < "$GW_MAP"
+log "IPv6 设备分流已同步：$code_index 个网关，LAN 前缀动态取自 $LAN_DEV；IPv4 独立运行"
+exit 0

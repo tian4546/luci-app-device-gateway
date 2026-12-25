@@ -1,0 +1,8 @@
+config settings 'main'
+	option enabled '1'
+	# Empty ipv4_enabled retains the legacy main.enabled behavior.
+	option ipv6_enabled '0'
+	option health_enabled '1'
+	option health_interval '30'
+	option health_failover '0'
+
